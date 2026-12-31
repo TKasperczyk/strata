@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { readArchive, readState, writeState } from '../src/archive.js'
 import { compact, DeclineError, HEADER_MARK, mediaExtension, OversizeError, planLedger, prepare, UnpreservableError, type LedgerFn } from '../src/compact.js'
 import { readReady, tryLock } from '../src/ready.js'
-import { effectiveBudgetTokens, loadConfig, type Config } from '../src/config.js'
+import { effectiveBudgetTokens, loadConfig, shareChars, type Config } from '../src/config.js'
 import { renderEpisode, renderIndex, segmentEpisodes } from '../src/episodes.js'
 import { maskMessage, messageChars, STUB_PREFIX } from '../src/mask.js'
 import type { Message, OutputEntry } from '../src/types.js'
@@ -93,6 +93,213 @@ describe('segmentUnits', () => {
   it('keeps a streamed response and its interleaved results in one exchange', () => {
     const units = segmentUnits(interleaved(0))
     expect(units.map(u => [u.kind, u.end - u.start])).toEqual([['prompt', 1], ['exchange', 6], ['exchange', 1]])
+  })
+})
+
+describe('pinned compaction history', () => {
+  const pressure = () => [
+    ...Array.from({ length: 30 }, (_, n) => turn(n).slice(1)).flat(),
+    user('Any progress?')
+  ]
+  const pinnedHeader = (header: string) => {
+    const pinnedStart = header.indexOf('\n\n## Original request')
+    expect(pinnedStart).toBeGreaterThan(0)
+    return header.slice(pinnedStart).split('\n\n## Session ledger')[0]
+  }
+  const toolResult = (id: string, text: string, isError = true): Message => ({
+    ...user(''),
+    toolResults: [{ tool_use_id: id, text, isError }]
+  })
+  const userRejection = "The user doesn't want to proceed with this tool use. The tool use was rejected."
+  const interruption = '[Request interrupted by user for tool use]'
+  const ask = (id: string): Message => ({
+    role: 'assistant', text: '', toolUses: [{ tool_use_id: id, tool: 'AskUserQuestion', input: {} }]
+  })
+
+  it('pins recent evicted user corrections under the shared cap even after a huge original and follow-up paste', async () => {
+    const corrected = 'Do not write to production.'
+    const transcript = [
+      user('Original task: ' + 'large original '.repeat(700)),
+      ...Array.from({ length: 6 }, (_, n) => user('Older follow-up ' + n)),
+      user('<task-notification>agent finished</task-notification>'),
+      user('Paste head ' + 'paste body '.repeat(700) + ' Paste tail'),
+      user('<local-command-stdout>command finished</local-command-stdout>'),
+      user('<command-name>/reload-plugins</command-name>'),
+      user(corrected),
+      ...pressure()
+    ]
+    const result = await run(transcript)
+    const pinned = pinnedHeader(materialize(transcript, result.entries)[0].text)
+    expect(pinned.length).toBeLessThanOrEqual(shareChars(config, 'pinned'))
+    expect(result.stats.outputChars).toBeLessThanOrEqual(BUDGET_CHARS)
+    expect(pinned).toContain('## Original request (seq 0)\nOriginal task:')
+    const followups = pinned.split('## Evicted user messages')[1]
+    expect(followups).toContain('[seq 8] Paste head')
+    expect(followups).toContain('Paste tail')
+    expect(followups).toContain('[seq 11] ' + corrected)
+    expect(followups.indexOf('Paste tail')).toBeLessThan(followups.indexOf(corrected))
+    expect(followups.match(/Older evicted user messages omitted/g)).toHaveLength(1)
+    expect(followups).not.toContain('Older follow-up 0')
+    expect(followups).not.toMatch(/task-notification|local-command-stdout|reload-plugins/)
+  })
+
+  it('keeps the original request alone when there are no other evicted user prompts or genuine blocks', async () => {
+    const original = 'Inspect the transcript.'
+    const transcript = [
+      user(original),
+      call('shell-error'),
+      toolResult('shell-error', 'ls: cannot open directory test: Permission denied'),
+      call('shell-denied'),
+      toolResult('shell-denied', 'Permission denied'),
+      call('unwrapped-block'),
+      toolResult('unwrapped-block', 'Blocked: shell status'),
+      call('successful-read'),
+      toolResult('successful-read', userRejection, false),
+      ...pressure()
+    ]
+    const result = await run(transcript)
+    expect(pinnedHeader(materialize(transcript, result.entries)[0].text))
+      .toBe('\n\n## Original request (seq 0)\n' + original)
+  })
+
+  it('pins rejected actions with seqs and deduplicates adjacent interruptions', async () => {
+    config.shares = { ...config.shares, pinned: 0.25 }
+    const permission = 'Permission to use Read has been denied by the user.'
+    const hook = 'PreToolUse:Read hook blocking error from command: restricted file'
+    const transcript = [
+      user('Read the requested files.'),
+      call('denied'), toolResult('denied', permission),
+      call('hooked'), { ...toolResult('hooked', '<tool_use_error>' + hook + '</tool_use_error>'), text: interruption },
+      call('rejected'), toolResult('rejected', userRejection),
+      user(interruption),
+      call('interrupted'), user(interruption),
+      ...pressure()
+    ]
+    const result = await run(transcript)
+    const pinned = pinnedHeader(materialize(transcript, result.entries)[0].text)
+    const blocks = pinned.split('## Evicted blocks and rejections')[1]
+    expect(blocks.trim().split('\n\n')).toEqual([
+      '[seq 2] Read: ' + permission + '\nAction: /src/denied.ts',
+      '[seq 4] Read: ' + hook + '\nAction: /src/hooked.ts',
+      '[seq 6] Read: ' + userRejection + '\nAction: /src/rejected.ts',
+      '[seq 9] ' + interruption + ' (Read)'
+    ])
+    expect(pinned).not.toContain('## Evicted user messages')
+  })
+
+  it.each([
+    'Permission for this tool use was denied.',
+    'Permission for this command was denied by a built-in Claude Code safety check.',
+    'Permission for this action has been denied.',
+    'Permission denied by hook',
+    'Permission denied by PermissionRequest hook',
+    'Permission denied by user',
+    'Permission denied by plugin',
+    'Permission denied by permission rule',
+    'Permission denied by policy',
+    'User rejected tool use',
+    '   <tool_use_error>Blocked: restricted action</tool_use_error>',
+    'Interrupted: the response that made this tool call was stopped by a safety classifier.'
+  ])('recognizes the Claude Code denial %s', async wireText => {
+    config.shares = { ...config.shares, pinned: 0.25 }
+    const id = 'observed-denial'
+    const transcript = [user('Inspect project files.'), call(id), toolResult(id, wireText), ...pressure()]
+    const result = await run(transcript)
+    const pinned = pinnedHeader(materialize(transcript, result.entries)[0].text)
+    const reason = wireText.includes('<tool_use_error>') ? 'Blocked: restricted action' : wireText
+    expect(pinned).toContain('## Evicted blocks and rejections\n\n[seq 2] Read: ' + reason)
+    expect(pinned).not.toContain('<tool_use_error>')
+  })
+
+  it('keeps bounded, distinguishable command and path hints on otherwise identical rejections', async () => {
+    config.shares = { ...config.shares, pinned: 0.25 }
+    const command = 'inspect-target --details ' + 'large-argument '.repeat(20) + '\n --last'
+    const path = '/dir/other.txt'
+    const transcript = [
+      user('Inspect two targets.'),
+      { ...call('command'), toolUses: [{ tool_use_id: 'command', tool: 'Bash', input: { command } }] },
+      toolResult('command', userRejection),
+      { ...call('path'), toolUses: [{ tool_use_id: 'path', tool: 'Glob', input: { path } }] },
+      toolResult('path', userRejection),
+      ...pressure()
+    ]
+    const result = await run(transcript)
+    const pinned = pinnedHeader(materialize(transcript, result.entries)[0].text)
+    const hints = [...pinned.matchAll(/^Action: (.+)$/gm)].map(match => match[1])
+    expect(hints).toEqual([expect.stringMatching(/^inspect-target .*….*--last$/), path])
+    expect(hints[0].length).toBeLessThanOrEqual(72)
+  })
+
+  it('pins successful AskUserQuestion answers in archived user order and strips the continuation boilerplate', async () => {
+    const decision = 'Your questions have been answered: "What next?"="Stop here, write it up"'
+    const correction = 'Keep the original file.'
+    const secondAnswer = 'Leave the data alone.'
+    const transcript = [
+      user('Assess the proposed change.'),
+      ask('answered'),
+      call('other'),
+      toolResult('other', decision, false),
+      toolResult('answered', decision + '. You can now continue with these answers in mind.', false),
+      user(correction),
+      ask('legacy'),
+      toolResult('legacy', secondAnswer, false),
+      ask('failed'),
+      toolResult('failed', 'The answer failed to save.'),
+      ...pressure()
+    ]
+    const result = await run(transcript)
+    const pinned = pinnedHeader(materialize(transcript, result.entries)[0].text)
+    expect(pinned.split('## Evicted user messages')[1]?.trim().split('\n\n')).toEqual([
+      '[seq 4] ' + decision,
+      '[seq 5] ' + correction,
+      '[seq 7] ' + secondAnswer
+    ])
+    expect(pinned.length).toBeLessThanOrEqual(shareChars(config, 'pinned'))
+  })
+
+  it('uses the first prompt as the original fallback when all evicted user prompts are wrappers', async () => {
+    const wrapper = '<command-name>/review</command-name>'
+    const answerText = 'Write this up first.'
+    const transcript = [user(wrapper), ask('fallback'), toolResult('fallback', answerText, false), ...pressure()]
+    const result = await run(transcript)
+    const pinned = pinnedHeader(materialize(transcript, result.entries)[0].text)
+    expect(pinned).toContain('## Original request (seq 0)\n' + wrapper)
+    expect(pinned).toContain('## Evicted user messages\n\n[seq 2] ' + answerText)
+  })
+
+  it('pins an AskUserQuestion answer even when the evicted history has no standalone user row', async () => {
+    const answerText = 'Write this up first.'
+    const transcript = [ask('answer-only'), toolResult('answer-only', answerText, false), ...pressure()]
+    const result = await run(transcript)
+    const header = materialize(transcript, result.entries)[0].text
+    expect(header).toContain('## Evicted user messages\n\n[seq 1] ' + answerText)
+    expect(header).not.toContain('## Original request')
+  })
+
+  it('keeps newest rejections through successive compactions within the shared pinned budget', async () => {
+    const recent = 'Tool use rejected by user.'
+    const corrected = 'Keep the original file.'
+    const transcript = [
+      user('Review the files.'),
+      ...Array.from({ length: 8 }, (_, n) => [
+        call('hook-' + n), toolResult('hook-' + n, 'PreToolUse hook blocked this read ' + n)
+      ]).flat(),
+      call('latest'), toolResult('latest', recent),
+      user(corrected),
+      ...pressure()
+    ]
+    const first = await run(transcript)
+    const live = [...materialize(transcript, first.entries), ...pressure()]
+    const second = await run(live)
+    expect(second.stats.matchedPrevious).toBe(true)
+    const pinned = pinnedHeader(materialize(live, second.entries)[0].text)
+    const blocks = pinned.split('## Evicted blocks and rejections')[1]
+    expect(pinned.length).toBeLessThanOrEqual(shareChars(config, 'pinned'))
+    expect(pinned).toContain(corrected)
+    expect(blocks).toContain('[seq 18] Read: Tool use')
+    expect(blocks).toContain('/src/latest.ts')
+    expect(blocks).not.toContain('[seq 2]')
+    expect(blocks.length).toBeLessThanOrEqual(Math.floor(shareChars(config, 'pinned') / 4))
   })
 })
 

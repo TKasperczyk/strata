@@ -11,8 +11,8 @@ The rebuilt context has these layers, oldest first:
 
 | Layer | Default share | Contents |
 |---|---|---|
-| Header: original request | up to 4% | The first real user prompt of the archived part (skipping synthetic command/notification wrappers such as `/reload-plugins` or `<task-notification>`). |
-| Header: ledger | up to 6% | A state document (goal, constraints, decisions with reasons, dead ends, current state, open items). The ledger model rewrites it each compaction, with `#seq` citations into the archive, and rebuilds it from the whole archive every 5 compactions. Over-budget trims protect `## Current state` and `## Open items`. |
+| Header: pinned history | up to 4% | The first real user prompt, recent evicted user prompts (including corrections and vetoes), and explicit tool rejections, denials, and interruptions. Later prompts and blocks cite archive seqs. Long entries are capped and synthetic command or notification wrappers are skipped. |
+| Header: ledger | up to 6% | A state document (goal, constraints, decisions with reasons, dead ends, current state, open items). The ledger model tracks user constraints and supersessions and records what was blocked and why, with `#seq` citations. It rebuilds from the whole archive every 5 compactions. Trims cut decisions and the goal before dead ends, open items, constraints, and current state. |
 | Header: episode index | up to 6% | One deterministic line per archived prompt-turn: prompt, tools, files, Bash commands, errors/hints, outcome. Older episodes coarsen first so the newest evicted episodes and any lagging post-ledger gap stay detailed. |
 | Masked middle | 24% + slack | User and assistant text capped with head+tail excerpts. Tool calls kept with shortened arguments. Large tool results replaced by `[strata elided … archive seq N]` with head+tail excerpts. Tool calls are never dropped, which avoids the fabricated-work failure seen in fast-jev-compaction #65. |
 | Verbatim tail | rest + slack | The newest units, unmasked: user prompts stay as the engine's own messages (pasted images intact), completed exchanges emit as raw built turns (avoiding Claude Code's `--resume` `parentUuid`/`message.id` cloner bugs and dropping stale thinking blocks), and in-flight mid-turn thinking stays verbatim by handle. Unused header slack flows to the verbatim tail and masked middle, and unused tail slack flows to the masked middle. |
@@ -68,7 +68,7 @@ Each compaction rewrites the start of the conversation, so the next request miss
 ## Development
 
 ```bash
-pnpm install && pnpm build        # tsc, then re-bundles plugin/bin/strata.mjs (commit it)
+pnpm install && pnpm build        # tsc, then rebuilds the CLI and ledger formatter bundled with the plugin
 pnpm test                       # core invariants
 claude plugin test plugin          # compaction hook and background ledger
 claude plugin test plugin-trigger  # self-trigger

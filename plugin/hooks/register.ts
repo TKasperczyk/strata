@@ -1,4 +1,5 @@
 import type { EngineInterface, ModelCompleteResult, Next, Register, SessionCompactInput, SessionCompactResult, SessionMessage } from 'claude-code'
+import { buildLedgerPrompt, trimLedger } from './ledger-format.mjs'
 
 declare module 'claude-code' {
   interface McpToolInputs {
@@ -125,66 +126,9 @@ function describeModelFailure(res: Extract<ModelCompleteResult, { isAnswered: fa
   return res.reason
 }
 
-function buildLedgerPrompt(previous: string, chunk: string, maxChars: number, focus?: string): string {
-  return [
-    `Current ledger:\n${previous || '(empty: this is the first eviction)'}`,
-    focus ? `The user asked this compaction to keep or stress: ${focus}` : '',
-    `Newly archived history (#seq prefixes are archive seq numbers; "[strata elided …]" marks results kept only in the archive):\n${chunk}`,
-    `Write the updated ledger. Stay under ${maxChars.toLocaleString('en-US')} characters.`
-  ]
-    .filter(Boolean)
-    .join('\n\n')
-}
-
 /** The CLI ships inside the plugin as one bundled file, so an installed copy needs only node. */
 function cli($: EngineInterface): string[] {
   return ['node', `${$.plugin.root}/bin/strata.mjs`]
-}
-
-function safeSlicePrefix(text: string, max: number): string {
-  if (max <= 0) return ''
-  if (text.length <= max) return text
-  const code = text.charCodeAt(max - 1)
-  return code >= 0xd800 && code <= 0xdbff ? text.slice(0, max - 1) : text.slice(0, max)
-}
-
-/** Compact section-aware trim for intermediate multi-chunk ledger outputs, preserving Current state and Open items. */
-function trimIntermediateLedger(ledger: string, maxChars: number): string {
-  if (maxChars <= 0) return ''
-  if (ledger.length <= maxChars) return ledger
-  const priorityOf = (h: string) => {
-    const l = h.toLowerCase()
-    if (l.includes('current state')) return 6
-    if (l.includes('open item')) return 5
-    if (l.includes('goal')) return 4
-    if (l.includes('constraint') || l.includes('preference')) return 3
-    if (l.includes('decision')) return 2
-    if (l.includes('dead end')) return 1
-    return 0
-  }
-  const sections: Array<{ heading: string; priority: number; lines: string[] }> = []
-  for (const line of ledger.split('\n')) {
-    if (line.startsWith('## ')) sections.push({ heading: line, priority: priorityOf(line), lines: [] })
-    else if (sections.length > 0 && line.trim()) sections[sections.length - 1]!.lines.push(line)
-  }
-  if (!sections.length) return safeSlicePrefix(ledger, maxChars)
-  const render = () => sections.map(s => (s.lines.length ? `${s.heading}\n${s.lines.join('\n')}` : s.heading)).join('\n\n')
-  let out = render()
-  while (out.length > maxChars && sections.length > 0) {
-    const ordered = [...sections].sort((a, b) => a.priority - b.priority)
-    const empty = ordered.find(s => s.lines.length === 0)
-    if (empty) {
-      sections.splice(sections.indexOf(empty), 1)
-      out = render()
-      continue
-    }
-    const target = ordered[0]!
-    if (target.lines.length > 1) target.lines.shift()
-    else if (sections.length > 1) sections.splice(sections.indexOf(target), 1)
-    else break
-    out = render()
-  }
-  return out.length <= maxChars ? out : safeSlicePrefix(out, maxChars)
 }
 
 /**
@@ -238,8 +182,8 @@ async function executeLedgerPlan($: EngineInterface, plan: LedgerPlanNeeded): Pr
     if (!reply.isAnswered) throw new Error(`ledger model failed: ${describeModelFailure(reply)}`)
     const text = reply.text.trim()
     if (!text) throw new Error('ledger model returned empty text')
-    // Bound intermediate chunk outputs section-aware so Current state / Open items survive multi-chunk runs.
-    ledger = plan.chunks.length > 1 ? trimIntermediateLedger(text, plan.maxChars * 2) : text
+    // Use the same section priorities for intermediate and committed ledgers.
+    ledger = plan.chunks.length > 1 ? trimLedger(text, plan.maxChars * 2) : text
   }
   return {
     ledger,

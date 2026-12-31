@@ -92,8 +92,67 @@ describe('ledger rendering and helpers', () => {
     expect(trimmed).toContain('passes 42/42 unit tests (#40)')
     expect(trimmed).toContain('## Open items')
     expect(trimmed).toContain('Add rollback test for interrupted migration (#42)')
-    // Lower-priority historical dead ends were trimmed first.
+    // The latest dead end still survives after trimming decisions and the goal.
+    expect(trimmed).not.toContain('Use better-sqlite3')
+    expect(trimmed).not.toContain('Migrate session storage')
+    expect(trimmed).toContain('Tried single-file lock')
     expect(trimmed).not.toContain('Tried sql.js WASM build')
+  })
+
+  it('preserves the latest user veto under a squeeze that drops open items and dead ends', () => {
+    const veto = '- [USER] Do not deploy or run prod migrations (#93)'
+    const state = '- Branch passes the migration tests (#94)'
+    const full = [
+      '## Constraints and preferences',
+      '- [USER] Deploy when the migration tests pass, SUPERSEDED by #93 (#1)',
+      veto,
+      '## Dead ends',
+      '- The production write was blocked by the deploy hook (#91)',
+      '## Current state',
+      state,
+      '## Open items',
+      '- Run migrations locally against a production snapshot (#95)'
+    ].join('\n')
+
+    const trimmed = trimLedger(full, 155)
+    expect(trimmed.length).toBeLessThanOrEqual(155)
+    expect(trimmed).toContain(veto)
+    expect(trimmed).toContain(state)
+    expect(trimmed).not.toContain('Deploy when')
+    expect(trimmed).not.toContain('## Open items')
+    expect(trimmed).not.toContain('## Dead ends')
+  })
+
+  it('trims superseded, agent, untagged, then active user constraints, oldest first within each group', () => {
+    const heading = '## Constraints and preferences'
+    const latestUser = '- [USER] Leave state unset (#7)'
+    const removalOrder = [
+      '- [USER] Publish now, SUPERSEDED by #7 (#3)',
+      '- [USER] Migrate old state, SUPERSEDED by #7 (#6)',
+      '- [AGENT] Assume Linux only (#2)',
+      '- [AGENT] Infer that archived runs can wait (#5)',
+      '- Check the day of the week (#1)',
+      '- Recognize that Monday comes next (#4)',
+      '- [USER] Use the existing directory (#0)'
+    ]
+    const kept = [removalOrder[6], removalOrder[4], removalOrder[2], removalOrder[0], removalOrder[5], removalOrder[3], removalOrder[1], latestUser]
+    const full = [heading, ...kept].join('\n')
+    for (const removed of removalOrder) {
+      kept.splice(kept.indexOf(removed), 1)
+      const expected = [heading, ...kept].join('\n')
+      expect(trimLedger(full, expected.length)).toBe(expected)
+    }
+  })
+
+  it.each([false, true])('preserves part of the final lower-priority constraint without a trim marker (previous trim: %s)', previouslyTrimmed => {
+    const heading = '## Constraints and preferences'
+    const prefix = '- [USER] Do not deploy prod'
+    const veto = prefix + ' because the schema migration still needs a staging drill and a tested rollback (#3)'
+    const state = '\n## Current state\n- Staging has passed unit tests (#4)'
+    const extra = previouslyTrimmed ? ['- [AGENT] Check status (#2)'] : []
+    const full = [heading, veto, ...extra, state].join('\n')
+    const expected = [heading, prefix + '…', state].join('\n')
+    expect(trimLedger(full, expected.length)).toBe(expected)
   })
 
   it('trimLedger strictly enforces maxChars even under extreme squeezes and plain text', () => {

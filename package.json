@@ -1,6 +1,6 @@
 {
   "name": "strata",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "Layered, budget-bounded compaction for Claude Code: archive everything, rebuild context from the raw history every time",
   "type": "module",
   "bin": {
@@ -11,7 +11,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "replay": "tsx src/cli.ts replay",
-    "bundle": "esbuild src/cli.ts --bundle --platform=node --format=esm --target=node20 --outfile=plugin/bin/strata.mjs --banner:js=\"// Bundled by esbuild from src/ (pnpm bundle); do not edit.\" --log-level=warning"
+    "bundle": "esbuild bin/strata=src/cli.ts hooks/ledger-format=src/ledger-format.ts --bundle --platform=node --format=esm --target=node20 --outdir=plugin --out-extension:.js=.mjs --banner:js=\"// Bundled by esbuild from src/ (pnpm bundle); do not edit.\" --log-level=warning"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.90.0"

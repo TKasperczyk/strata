@@ -4,9 +4,9 @@ import { appendArchive, archivePath, fingerprint, matchedPrefix, matchedResumedT
 import { budgetChars, shareChars, withEffectiveBudget, type Config } from './config.js'
 import { renderEpisode, renderIndex, segmentEpisodes } from './episodes.js'
 import { LEDGER_SYSTEM_PROMPT, ledgerMaskConfig, ledgerMaxTokens, ledgerRequests, renderSpan, trimLedger, updateLedger, type LedgerUpdate } from './ledger.js'
-import { maskMessage, messageChars, renderMessage, safeSlicePrefix } from './mask.js'
+import { maskMessage, messageChars, renderMessage, safeSlicePrefix, safeSliceSuffix } from './mask.js'
 import { acquireLock, compatibleReady, prefixHash, tryLock, writeReady } from './ready.js'
-import { HEADER_MARK, type ArchivedMessage, type Message, type OutputEntry, type OutputRecord, type SessionState } from './types.js'
+import { HEADER_MARK, type ArchivedMessage, type Message, type OutputEntry, type OutputRecord, type SessionState, type ToolResult, type ToolUse } from './types.js'
 import { isPrompt as isUnitPrompt, isToolResultRow, rebuildToolResultRow, rebuildUnit, segmentUnits, type Unit } from './units.js'
 import { calibratedTextChars, calibrateWeights, hiddenByRow, hiddenChars, type ApiMessage, type Hidden, type UsageReading } from './weights.js'
 
@@ -141,10 +141,6 @@ export function mediaExtension(mediaType: string): string {
   return raw || 'png'
 }
 
-function isPrompt(m: Message): boolean {
-  return m.role === 'user' && m.text.trim() !== '' && !(m.toolResults?.length)
-}
-
 /** Wrapper messages that do not start a new user turn mid-tool-loop. */
 const NON_TURN_WRAPPER_RE =
   /^(?:<(?:local-command-[a-z-]+|task-notification|system-reminder|teammate-message|bash-notification|scheduled-task|user-prompt-submit-hook|agent-notification)\b|\[(?:Request interrupted|Orphaned tool result))/i
@@ -154,7 +150,9 @@ const COMMAND_WRAPPER_RE = /^<(?:command-name|command-message|command-args|bash-
 const NON_EMPTY_COMMAND_ARGS_RE = /<command-args>\s*\S[\s\S]*?<\/command-args>/i
 
 function isTurnPrompt(m: Message): boolean {
-  return isPrompt(m) && !NON_TURN_WRAPPER_RE.test(m.text.trimStart())
+  if (!isUnitPrompt(m)) return false
+  const text = m.text.trimStart()
+  return text !== '' && !NON_TURN_WRAPPER_RE.test(text)
 }
 
 function isOriginalRequest(m: Message): boolean {
@@ -241,6 +239,126 @@ function headerPreamble(input: CompactInput, dir: string): string {
   return `${HEADER_MARK} Older turns of this session were moved out of context. Every message's text is archived in ${archivePath(dir)} (one JSON message per line; line N+1 is seq N), and its images as files under ${join(dir, 'media')}. ${access} "[strata elided …]" markers in the turns below point to archived tool results; read the archive or re-run the tool when you need the exact text. Never treat the index or ledger as proof that work happened: verify against files, git, or the archive before relying on it.`
 }
 
+type Pin = Pick<ArchivedMessage, 'seq' | 'text'>
+
+const HEADER_GAP = '\n\n'
+const INTERRUPTED_BY_USER_RE = /^\[Request interrupted by user\b[^\]\n]*\]/i
+const TOOL_ERROR_WRAPPER_RE = /^<tool_use_error>\s*/i
+const ANSWER_BOILERPLATE = '. You can now continue with these answers in mind.'
+const ACTION_HINT_CHARS = 72
+const TOOL_REJECTION_PATTERNS = [
+  /^(?:The user doesn['’]t want to proceed|rejected by (?:the )?user|(?:the )?user rejected (?:this )?tool use)\b/i,
+  /^(?:the )?tool use\b[^\n]{0,80}\brejected\b/i,
+  /^Permission (?:to use|for) [^\n]+? (?:has been|was) denied\b/i,
+  /^Permission denied by (?:a |the )?(?:(?:PermissionRequest |PreToolUse )?hook|user|plugin|permission rule|policy)\b/i,
+  /^(?:the )?(?:PreToolUse|hook)\b[^\n]{0,160}\b(?:blocked|blocking error|denied|prevented)\b/i,
+  /^(?:tool use|tool execution|command) (?:was )?(?:blocked|denied|prevented) by (?:a |the )?(?:PreToolUse|hook)\b/i,
+  /^Interrupted: the response that made this tool call was stopped by a safety classifier\b/i
+]
+
+function rejectionText(result: ToolResult): string | undefined {
+  if (result.isError !== true) return undefined
+  const raw = result.text.trimStart()
+  const text = raw.replace(TOOL_ERROR_WRAPPER_RE, '')
+  if ((raw !== text && /^Blocked:/i.test(text)) || TOOL_REJECTION_PATTERNS.some(pattern => pattern.test(text))) {
+    return text.replace(/<\/tool_use_error>\s*$/i, '').trimEnd()
+  }
+}
+
+function collectEvictedPins(evicted: ArchivedMessage[]): { original?: ArchivedMessage; followups: Pin[]; blocks: Pin[] } {
+  let original: ArchivedMessage | undefined
+  const followups: Pin[] = []
+  const blocks: Pin[] = []
+  const calls = new Map<string, ToolUse>()
+  let priorCall: string | undefined
+  let priorRejected = false
+  for (const row of evicted) {
+    if (isOriginalRequest(row)) {
+      if (original) followups.push(row)
+      else original = row
+    }
+    for (const use of row.toolUses) calls.set(use.tool_use_id, use)
+    let rejected = false
+    for (const result of row.toolResults ?? []) {
+      const call = calls.get(result.tool_use_id)
+      if (call?.tool === 'AskUserQuestion' && result.isError !== true) {
+        const answer = result.text.trim()
+        const text = answer.endsWith(ANSWER_BOILERPLATE) ? answer.slice(0, -ANSWER_BOILERPLATE.length) : answer
+        if (text) followups.push({ seq: row.seq, text })
+        continue
+      }
+
+      const text = rejectionText(result)
+      if (!text) continue
+      rejected = true
+      let context = text
+      if (call) {
+        const { command, file_path, path } = call.input
+        const action = [command, file_path, path].find((value): value is string => typeof value === 'string' && value.trim() !== '')
+        const hint = action ? '\nAction: ' + pinExcerpt(action.trim().replace(/\s+/g, ' '), ACTION_HINT_CHARS) : ''
+        context = call.tool + ': ' + text + hint
+      }
+      blocks.push({ seq: row.seq, text: context })
+    }
+
+    // Claude Code often adds an interruption marker immediately after a rejected result.
+    const interruption = !rejected && !priorRejected && row.role === 'user' && INTERRUPTED_BY_USER_RE.exec(row.text.trimStart())
+    if (interruption) {
+      const marker = interruption[0]
+      blocks.push({ seq: row.seq, text: priorCall ? marker + ' (' + priorCall + ')' : marker })
+    }
+    priorCall = row.toolUses.length === 1 ? row.toolUses[0].tool : undefined
+    priorRejected = rejected
+  }
+  return { original: original ?? evicted.find(isUnitPrompt), followups, blocks }
+}
+
+const PIN_EXCERPT_GAP = ' … '
+
+function pinExcerpt(text: string, room: number): string {
+  if (text.length <= room) return text
+  if (room <= PIN_EXCERPT_GAP.length) return safeSlicePrefix(text, room)
+  const excerptRoom = room - PIN_EXCERPT_GAP.length
+  const head = Math.ceil(excerptRoom * 0.6)
+  return safeSlicePrefix(text, head) + PIN_EXCERPT_GAP + safeSliceSuffix(text, excerptRoom - head)
+}
+
+/** Pack a suffix of the entries with room for their labels and optional omission note. */
+function renderRecentPins(title: string, pins: Pin[], budget: number, entryCap: number, omission = ''): string {
+  const heading = HEADER_GAP + '## ' + title
+  const room = budget - heading.length
+  // Keep a single big entry from crowding out the message before it.
+  const cap = Math.min(entryCap, pins.length > 1 ? Math.floor((room - omission.length) / 2) : room)
+  const entries: string[] = []
+  let used = 0
+  for (let i = pins.length - 1; i >= 0; i--) {
+    const { seq, text } = pins[i]
+    const label = HEADER_GAP + '[seq ' + seq + '] '
+    if (label.length >= cap) break
+    const entry = label + pinExcerpt(text, cap - label.length)
+    if (used + entry.length + (i > 0 ? omission.length : 0) > room) break
+    entries.push(entry)
+    used += entry.length
+  }
+  return entries.length
+    ? heading + (entries.length < pins.length ? omission : '') + entries.reverse().join('')
+    : ''
+}
+
+function renderPinnedHistory(evicted: ArchivedMessage[], budget: number): string {
+  const { original, followups, blocks: blockPins } = collectEvictedPins(evicted)
+  const blocks = renderRecentPins('Evicted blocks and rejections', blockPins, Math.min(2_000, Math.floor(budget / 4)), 400)
+
+  const heading = original ? HEADER_GAP + '## Original request (seq ' + original.seq + ')\n' : ''
+  const room = budget - blocks.length
+  // Leave at least a third for follow-ups when the original is a large paste.
+  // Any room the new sections do not use goes back to the original request.
+  const followupRoom = original ? Math.max(Math.floor(room / 3), room - heading.length - original.text.length) : room
+  const messages = renderRecentPins('Evicted user messages', followups, followupRoom, 1_200, HEADER_GAP + '[Older evicted user messages omitted.]')
+  const originalRoom = room - messages.length - heading.length
+  return (original && originalRoom > 0 ? heading + safeSlicePrefix(original.text, originalRoom) : '') + messages + blocks
+}
+
 function buildHeader(
   input: CompactInput,
   dir: string,
@@ -249,9 +367,7 @@ function buildHeader(
   ledgerThrough: number,
   config: Config
 ): string {
-  const pinned = evicted.find(isOriginalRequest) ?? evicted.find(isPrompt)
-  const sections = [headerPreamble(input, dir)]
-  if (pinned) sections.push(`## Original request (seq ${pinned.seq})\n${safeSlicePrefix(pinned.text, shareChars(config, 'pinned'))}`)
+  const sections = [headerPreamble(input, dir) + renderPinnedHistory(evicted, shareChars(config, 'pinned'))]
   if (ledger) {
     // A ledger that lags the cut says so, so the gap is looked up, not assumed empty.
     const lag = ledgerThrough < evicted.length
@@ -262,7 +378,7 @@ function buildHeader(
   const protectAfterSeq = ledgerThrough < evicted.length ? evicted[ledgerThrough]?.seq : undefined
   const index = renderIndex(segmentEpisodes(evicted), shareChars(config, 'index'), { protectAfterSeq })
   if (index) sections.push(`## Archived episodes (oldest first)\n${index}`)
-  return sections.join('\n\n')
+  return sections.join(HEADER_GAP)
 }
 
 /** The ledger shown in the header, cut section-aware to the room the rest of the output leaves. */

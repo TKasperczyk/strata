@@ -6525,15 +6525,128 @@ async function createAnthropicClient() {
   });
 }
 
+// src/ledger-format.ts
+function buildLedgerPrompt(previous, chunk, maxChars, focus) {
+  return [
+    `Current ledger:
+${previous || "(empty: this is the first eviction)"}`,
+    focus ? `The user asked this compaction to keep or stress: ${focus}` : "",
+    `Newly archived history (#seq prefixes are archive seq numbers; "[strata elided \u2026]" marks results kept only in the archive):
+${chunk}`,
+    `Write the updated ledger. Stay under ${maxChars.toLocaleString("en-US")} characters.`
+  ].filter(Boolean).join("\n\n");
+}
+var OLDER_ITEMS_TRIMMED = "\u2026[older items trimmed]";
+var ITEMS_TRIMMED = "\u2026[trimmed]";
+function sectionMeta(heading) {
+  const lower = heading.toLowerCase();
+  if (lower.includes("current state")) return { priority: 6, keepNewest: true };
+  if (lower.includes("constraint") || lower.includes("preference")) return { priority: 5, keepNewest: true, retainUserConstraints: true };
+  if (lower.includes("open item")) return { priority: 4, keepNewest: true };
+  if (lower.includes("dead end")) return { priority: 3, keepNewest: true };
+  if (lower.includes("goal")) return { priority: 2, keepNewest: false };
+  if (lower.includes("decision")) return { priority: 1, keepNewest: true };
+  return { priority: 0, keepNewest: true };
+}
+function constraintPriority(line) {
+  if (/\bSUPERSEDED\b/i.test(line)) return 0;
+  const tag = /^\s*(?:[-*+]|\d+[.)])?\s*\[(USER|AGENT)\]/i.exec(line)?.[1].toUpperCase();
+  if (tag === "AGENT") return 1;
+  return tag === "USER" ? 3 : 2;
+}
+function trimMarker(section) {
+  return section.keepNewest && !section.retainUserConstraints ? OLDER_ITEMS_TRIMMED : ITEMS_TRIMMED;
+}
+function renderSections(preamble, sections) {
+  const blocks = [];
+  if (preamble) blocks.push(preamble);
+  for (const s of sections) {
+    const body = [];
+    if (s.trimmed && s.keepNewest) body.push(trimMarker(s));
+    body.push(...s.lines);
+    if (s.trimmed && !s.keepNewest) body.push(trimMarker(s));
+    blocks.push(body.length ? `${s.heading}
+${body.join("\n")}` : s.heading);
+  }
+  return blocks.join("\n\n");
+}
+function trimLedger(ledger, maxChars, note = "\n\u2026[ledger cut to its budget]") {
+  if (maxChars <= 0) return "";
+  if (ledger.length <= maxChars) return ledger;
+  const rawLines = ledger.split("\n");
+  const preambleLines = [];
+  const sections = [];
+  for (const line of rawLines) {
+    if (line.startsWith("## ")) {
+      const meta = sectionMeta(line);
+      sections.push({ heading: line, ...meta, lines: [], trimmed: false });
+    } else if (sections.length === 0) {
+      preambleLines.push(line);
+    } else if (line.trim()) {
+      sections[sections.length - 1].lines.push(line);
+    }
+  }
+  if (sections.length === 0) {
+    if (maxChars <= note.length) return safeSlicePrefix(ledger, maxChars);
+    return `${safeSlicePrefix(ledger, maxChars - note.length).trimEnd()}${note}`;
+  }
+  let preamble = preambleLines.join("\n").trim();
+  let current = renderSections(preamble, sections);
+  if (current.length > maxChars && preamble) {
+    preamble = "";
+    current = renderSections(preamble, sections);
+  }
+  while (current.length > maxChars && sections.length > 0) {
+    const ordered = [...sections].sort((a, b) => a.priority - b.priority);
+    const empty = ordered.find((s2) => s2.lines.length === 0);
+    if (empty) {
+      sections.splice(sections.indexOf(empty), 1);
+      current = renderSections(preamble, sections);
+      continue;
+    }
+    const s = ordered[0];
+    const overflow = current.length - maxChars;
+    const markerSize = trimMarker(s).length + 1;
+    if (s.trimmed && (overflow <= markerSize || s.lines.length === 1)) {
+      s.trimmed = false;
+    } else if (s.lines.length > 1) {
+      if (s.retainUserConstraints) {
+        const index = s.lines.reduce((lowest, line, i) => constraintPriority(line) < constraintPriority(s.lines[lowest]) ? i : lowest, 0);
+        s.lines.splice(index, 1);
+      } else if (s.keepNewest) s.lines.shift();
+      else s.lines.pop();
+      s.trimmed = true;
+    } else {
+      const target = s.lines[0].length - overflow - 1;
+      if (target >= 24 && target < s.lines[0].length) {
+        s.lines[0] = `${safeSlicePrefix(s.lines[0], target).trimEnd()}\u2026`;
+      } else if (sections.length > 1) {
+        sections.splice(sections.indexOf(s), 1);
+      } else {
+        const room = maxChars - s.heading.length - 2;
+        if (room >= 1 && room < s.lines[0].length) {
+          s.lines[0] = `${safeSlicePrefix(s.lines[0], room).trimEnd()}\u2026`;
+        } else {
+          break;
+        }
+      }
+    }
+    current = renderSections(preamble, sections);
+  }
+  if (current.length <= maxChars) return current;
+  if (maxChars <= note.length) return safeSlicePrefix(current, maxChars);
+  return `${safeSlicePrefix(current, maxChars - note.length).trimEnd()}${note}`;
+}
+
 // src/ledger.ts
 var LEDGER_SYSTEM_PROMPT = `You maintain the state ledger of a long Claude Code session whose older turns are being moved out of the live context into an archive.
 
 The ledger is a STATE document, not a history. Rewrite it so it reflects the session as of the newest history you are given. Use exactly these sections:
 
 ## Goal
-## Constraints and preferences   (what the user asked for or ruled out, in their terms)
+## Constraints and preferences   (initial and later user constraints, preferences, corrections, and vetoes)
 ## Decisions                     (what was chosen and WHY; mark replaced ones "SUPERSEDED by #seq")
-## Dead ends                     (approaches tried that failed, and the failure signal)
+## Dead ends                     (failed approaches, rejected actions, permission or hook denials, user interruptions, and review blocks)
 ## Current state                 (what exists now: files, branches, services, test status)
 ## Open items
 
@@ -6541,7 +6654,10 @@ Rules:
 - Every bullet cites the archive seq numbers it rests on, like (#412) or (#400-415).
 - Keep facts exact: names, paths, commands, error strings, numbers. Never round or paraphrase them.
 - Do not invent anything the history does not show. If something is unclear, say so.
-- Drop bullets that are no longer true, but keep decisions and dead ends: those prevent repeated mistakes.
+- Under Constraints and preferences, label user constraints [USER] and preserve them verbatim or in the user's own terms, including mid-session corrections and vetoes. Label agent inferences [AGENT] and keep them distinct from user instructions. Never drop a user constraint unless the user explicitly withdraws or supersedes it. Mark the old constraint "SUPERSEDED by #seq" using the user's withdrawal or replacement seq.
+- Under Dead ends, record what failed, was rejected, or was blocked, why, and at which #seq, so the next assistant can avoid repeating it. Carry these entries forward.
+- Order Constraints and preferences and Dead ends oldest first so the latest entries survive budget trimming.
+- Drop stale state and resolved open items. Keep decisions and dead ends.
 - Output only the ledger markdown, nothing else.`;
 var STANDALONE_MODEL_ALIASES = {
   sonnet: "claude-sonnet-4-6",
@@ -6588,108 +6704,10 @@ function renderSpan(messages, config) {
   if (current) chunks.push(current);
   return chunks;
 }
-function buildLedgerPrompt(previous, chunk, maxChars, focus) {
-  return [
-    `Current ledger:
-${previous || "(empty: this is the first eviction)"}`,
-    focus ? `The user asked this compaction to keep or stress: ${focus}` : "",
-    `Newly archived history (#seq prefixes are archive seq numbers; "[strata elided \u2026]" marks results kept only in the archive):
-${chunk}`,
-    `Write the updated ledger. Stay under ${maxChars.toLocaleString("en-US")} characters.`
-  ].filter(Boolean).join("\n\n");
-}
 var MAX_LEDGER_TOKENS = 64e3;
 function ledgerMaxTokens(maxChars) {
   if (!Number.isFinite(maxChars)) return maxChars === Infinity ? MAX_LEDGER_TOKENS : 2e3;
   return Math.min(MAX_LEDGER_TOKENS, Math.max(2e3, estimateTokens(maxChars) * 2));
-}
-function sectionMeta(heading) {
-  const lower = heading.toLowerCase();
-  if (lower.includes("current state")) return { priority: 6, keepNewest: true };
-  if (lower.includes("open item")) return { priority: 5, keepNewest: true };
-  if (lower.includes("goal")) return { priority: 4, keepNewest: false };
-  if (lower.includes("constraint") || lower.includes("preference")) return { priority: 3, keepNewest: false };
-  if (lower.includes("decision")) return { priority: 2, keepNewest: true };
-  if (lower.includes("dead end")) return { priority: 1, keepNewest: true };
-  return { priority: 0, keepNewest: true };
-}
-function renderSections(preamble, sections) {
-  const blocks = [];
-  if (preamble) blocks.push(preamble);
-  for (const s of sections) {
-    const body = [];
-    if (s.trimmed && s.keepNewest) body.push("\u2026[older items trimmed]");
-    body.push(...s.lines);
-    if (s.trimmed && !s.keepNewest) body.push("\u2026[trimmed]");
-    blocks.push(body.length ? `${s.heading}
-${body.join("\n")}` : s.heading);
-  }
-  return blocks.join("\n\n");
-}
-function trimLedger(ledger, maxChars, note = "\n\u2026[ledger cut to its budget]") {
-  if (maxChars <= 0) return "";
-  if (ledger.length <= maxChars) return ledger;
-  const rawLines = ledger.split("\n");
-  const preambleLines = [];
-  const sections = [];
-  for (const line of rawLines) {
-    if (line.startsWith("## ")) {
-      const meta = sectionMeta(line);
-      sections.push({ heading: line, ...meta, lines: [], trimmed: false });
-    } else if (sections.length === 0) {
-      preambleLines.push(line);
-    } else if (line.trim()) {
-      sections[sections.length - 1].lines.push(line);
-    }
-  }
-  if (sections.length === 0) {
-    if (maxChars <= note.length) return safeSlicePrefix(ledger, maxChars);
-    return `${safeSlicePrefix(ledger, maxChars - note.length).trimEnd()}${note}`;
-  }
-  let preamble = preambleLines.join("\n").trim();
-  let current = renderSections(preamble, sections);
-  if (current.length > maxChars && preamble) {
-    preamble = "";
-    current = renderSections(preamble, sections);
-  }
-  while (current.length > maxChars && sections.length > 0) {
-    const ordered = [...sections].sort((a, b) => a.priority - b.priority);
-    const empty = ordered.find((s2) => s2.lines.length === 0);
-    if (empty) {
-      sections.splice(sections.indexOf(empty), 1);
-      current = renderSections(preamble, sections);
-      continue;
-    }
-    const s = ordered[0];
-    if (s.lines.length > 1) {
-      if (s.keepNewest) s.lines.shift();
-      else s.lines.pop();
-      s.trimmed = true;
-    } else {
-      const overflow = current.length - maxChars;
-      const markerDelta = s.trimmed ? 0 : s.keepNewest ? "\u2026[older items trimmed]\n".length : "\n\u2026[trimmed]".length;
-      const target = s.lines[0].length - overflow - markerDelta - 1;
-      if (target >= 24 && target < s.lines[0].length) {
-        s.lines[0] = `${safeSlicePrefix(s.lines[0], target).trimEnd()}\u2026`;
-        s.trimmed = true;
-      } else if (sections.length > 1) {
-        sections.splice(sections.indexOf(s), 1);
-      } else if (s.trimmed) {
-        s.trimmed = false;
-      } else {
-        const room = maxChars - s.heading.length - 2;
-        if (room >= 1 && room < s.lines[0].length) {
-          s.lines[0] = `${safeSlicePrefix(s.lines[0], room).trimEnd()}\u2026`;
-        } else {
-          break;
-        }
-      }
-    }
-    current = renderSections(preamble, sections);
-  }
-  if (current.length <= maxChars) return current;
-  if (maxChars <= note.length) return safeSlicePrefix(current, maxChars);
-  return `${safeSlicePrefix(current, maxChars - note.length).trimEnd()}${note}`;
 }
 function ledgerRequests(span, config) {
   return renderSpan(span, config).length;
@@ -7231,14 +7249,13 @@ function mediaExtension(mediaType) {
   const raw = mime.split("/")[1]?.replace(/[^a-z0-9]/g, "").slice(0, 8);
   return raw || "png";
 }
-function isPrompt3(m) {
-  return m.role === "user" && m.text.trim() !== "" && !m.toolResults?.length;
-}
 var NON_TURN_WRAPPER_RE = /^(?:<(?:local-command-[a-z-]+|task-notification|system-reminder|teammate-message|bash-notification|scheduled-task|user-prompt-submit-hook|agent-notification)\b|\[(?:Request interrupted|Orphaned tool result))/i;
 var COMMAND_WRAPPER_RE = /^<(?:command-name|command-message|command-args|bash-input)\b/i;
 var NON_EMPTY_COMMAND_ARGS_RE = /<command-args>\s*\S[\s\S]*?<\/command-args>/i;
 function isTurnPrompt(m) {
-  return isPrompt3(m) && !NON_TURN_WRAPPER_RE.test(m.text.trimStart());
+  if (!isPrompt2(m)) return false;
+  const text = m.text.trimStart();
+  return text !== "" && !NON_TURN_WRAPPER_RE.test(text);
 }
 function isOriginalRequest(m) {
   if (!isTurnPrompt(m)) return false;
@@ -7289,11 +7306,109 @@ function headerPreamble(input, dir) {
   const access = input.hasNativeTools ? `Inspect archived messages with \`mcp__strata__show\` (supports \`seq\`, \`last_seq\`, \`offset\`, \`limit\`) or search the active branch with \`mcp__strata__search\`, or run \`${input.showCommand} <seq> [<last-seq>]\`.` : `Print one with \`${input.showCommand} <seq> [<last-seq>]\`.`;
   return `${HEADER_MARK} Older turns of this session were moved out of context. Every message's text is archived in ${archivePath(dir)} (one JSON message per line; line N+1 is seq N), and its images as files under ${join5(dir, "media")}. ${access} "[strata elided \u2026]" markers in the turns below point to archived tool results; read the archive or re-run the tool when you need the exact text. Never treat the index or ledger as proof that work happened: verify against files, git, or the archive before relying on it.`;
 }
+var HEADER_GAP = "\n\n";
+var INTERRUPTED_BY_USER_RE = /^\[Request interrupted by user\b[^\]\n]*\]/i;
+var TOOL_ERROR_WRAPPER_RE = /^<tool_use_error>\s*/i;
+var ANSWER_BOILERPLATE = ". You can now continue with these answers in mind.";
+var ACTION_HINT_CHARS = 72;
+var TOOL_REJECTION_PATTERNS = [
+  /^(?:The user doesn['’]t want to proceed|rejected by (?:the )?user|(?:the )?user rejected (?:this )?tool use)\b/i,
+  /^(?:the )?tool use\b[^\n]{0,80}\brejected\b/i,
+  /^Permission (?:to use|for) [^\n]+? (?:has been|was) denied\b/i,
+  /^Permission denied by (?:a |the )?(?:(?:PermissionRequest |PreToolUse )?hook|user|plugin|permission rule|policy)\b/i,
+  /^(?:the )?(?:PreToolUse|hook)\b[^\n]{0,160}\b(?:blocked|blocking error|denied|prevented)\b/i,
+  /^(?:tool use|tool execution|command) (?:was )?(?:blocked|denied|prevented) by (?:a |the )?(?:PreToolUse|hook)\b/i,
+  /^Interrupted: the response that made this tool call was stopped by a safety classifier\b/i
+];
+function rejectionText(result) {
+  if (result.isError !== true) return void 0;
+  const raw = result.text.trimStart();
+  const text = raw.replace(TOOL_ERROR_WRAPPER_RE, "");
+  if (raw !== text && /^Blocked:/i.test(text) || TOOL_REJECTION_PATTERNS.some((pattern) => pattern.test(text))) {
+    return text.replace(/<\/tool_use_error>\s*$/i, "").trimEnd();
+  }
+}
+function collectEvictedPins(evicted) {
+  let original;
+  const followups = [];
+  const blocks = [];
+  const calls = /* @__PURE__ */ new Map();
+  let priorCall;
+  let priorRejected = false;
+  for (const row of evicted) {
+    if (isOriginalRequest(row)) {
+      if (original) followups.push(row);
+      else original = row;
+    }
+    for (const use of row.toolUses) calls.set(use.tool_use_id, use);
+    let rejected = false;
+    for (const result of row.toolResults ?? []) {
+      const call = calls.get(result.tool_use_id);
+      if (call?.tool === "AskUserQuestion" && result.isError !== true) {
+        const answer = result.text.trim();
+        const text2 = answer.endsWith(ANSWER_BOILERPLATE) ? answer.slice(0, -ANSWER_BOILERPLATE.length) : answer;
+        if (text2) followups.push({ seq: row.seq, text: text2 });
+        continue;
+      }
+      const text = rejectionText(result);
+      if (!text) continue;
+      rejected = true;
+      let context = text;
+      if (call) {
+        const { command: command2, file_path, path: path2 } = call.input;
+        const action = [command2, file_path, path2].find((value) => typeof value === "string" && value.trim() !== "");
+        const hint = action ? "\nAction: " + pinExcerpt(action.trim().replace(/\s+/g, " "), ACTION_HINT_CHARS) : "";
+        context = call.tool + ": " + text + hint;
+      }
+      blocks.push({ seq: row.seq, text: context });
+    }
+    const interruption = !rejected && !priorRejected && row.role === "user" && INTERRUPTED_BY_USER_RE.exec(row.text.trimStart());
+    if (interruption) {
+      const marker = interruption[0];
+      blocks.push({ seq: row.seq, text: priorCall ? marker + " (" + priorCall + ")" : marker });
+    }
+    priorCall = row.toolUses.length === 1 ? row.toolUses[0].tool : void 0;
+    priorRejected = rejected;
+  }
+  return { original: original ?? evicted.find(isPrompt2), followups, blocks };
+}
+var PIN_EXCERPT_GAP = " \u2026 ";
+function pinExcerpt(text, room) {
+  if (text.length <= room) return text;
+  if (room <= PIN_EXCERPT_GAP.length) return safeSlicePrefix(text, room);
+  const excerptRoom = room - PIN_EXCERPT_GAP.length;
+  const head = Math.ceil(excerptRoom * 0.6);
+  return safeSlicePrefix(text, head) + PIN_EXCERPT_GAP + safeSliceSuffix(text, excerptRoom - head);
+}
+function renderRecentPins(title, pins, budget, entryCap, omission = "") {
+  const heading = HEADER_GAP + "## " + title;
+  const room = budget - heading.length;
+  const cap = Math.min(entryCap, pins.length > 1 ? Math.floor((room - omission.length) / 2) : room);
+  const entries = [];
+  let used = 0;
+  for (let i = pins.length - 1; i >= 0; i--) {
+    const { seq, text } = pins[i];
+    const label = HEADER_GAP + "[seq " + seq + "] ";
+    if (label.length >= cap) break;
+    const entry = label + pinExcerpt(text, cap - label.length);
+    if (used + entry.length + (i > 0 ? omission.length : 0) > room) break;
+    entries.push(entry);
+    used += entry.length;
+  }
+  return entries.length ? heading + (entries.length < pins.length ? omission : "") + entries.reverse().join("") : "";
+}
+function renderPinnedHistory(evicted, budget) {
+  const { original, followups, blocks: blockPins } = collectEvictedPins(evicted);
+  const blocks = renderRecentPins("Evicted blocks and rejections", blockPins, Math.min(2e3, Math.floor(budget / 4)), 400);
+  const heading = original ? HEADER_GAP + "## Original request (seq " + original.seq + ")\n" : "";
+  const room = budget - blocks.length;
+  const followupRoom = original ? Math.max(Math.floor(room / 3), room - heading.length - original.text.length) : room;
+  const messages = renderRecentPins("Evicted user messages", followups, followupRoom, 1200, HEADER_GAP + "[Older evicted user messages omitted.]");
+  const originalRoom = room - messages.length - heading.length;
+  return (original && originalRoom > 0 ? heading + safeSlicePrefix(original.text, originalRoom) : "") + messages + blocks;
+}
 function buildHeader(input, dir, evicted, ledger, ledgerThrough, config) {
-  const pinned = evicted.find(isOriginalRequest) ?? evicted.find(isPrompt3);
-  const sections = [headerPreamble(input, dir)];
-  if (pinned) sections.push(`## Original request (seq ${pinned.seq})
-${safeSlicePrefix(pinned.text, shareChars(config, "pinned"))}`);
+  const sections = [headerPreamble(input, dir) + renderPinnedHistory(evicted, shareChars(config, "pinned"))];
   if (ledger) {
     const lag = ledgerThrough < evicted.length ? `
 
@@ -7305,7 +7420,7 @@ ${ledger}${lag}`);
   const index = renderIndex(segmentEpisodes(evicted), shareChars(config, "index"), { protectAfterSeq });
   if (index) sections.push(`## Archived episodes (oldest first)
 ${index}`);
-  return sections.join("\n\n");
+  return sections.join(HEADER_GAP);
 }
 function fitLedger(ledger, room) {
   const MIN_USEFUL = 200;

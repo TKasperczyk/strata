@@ -394,13 +394,20 @@ describe('strataCompact', () => {
     expect(runs).toHaveLength(0)
   })
 
-  test('multi-chunk ledger execution trims oversized intermediate output section-aware, keeping Current state and Open items', async () => {
+  test('multi-chunk ledger execution preserves current state, user vetoes, and recent blocks in oversized intermediate output', async () => {
     const calls: Call[] = []
     const models: ModelCompleteRequest[] = []
     const stdout = JSON.stringify({ entries: [{ keep: 2 }], stats: { rawChars: 7000, outputChars: 3500, matched: 0, previousOutput: 0, cut: 2, ledgerThrough: 2 } })
     const bigChunk1 = [
+      '## Constraints and preferences',
+      '- [USER] Do not deploy (#52)',
+      '',
+      '## Decisions',
+      ...Array.from({ length: 10 }, (_, i) => '- Earlier decision ' + i + ' about the local test database (#40)'),
+      '',
       '## Dead ends',
       ...Array.from({ length: 40 }, (_, i) => `- Old dead end ${i} ${'d'.repeat(40)} (#${i})`),
+      '- The production write was blocked by the deploy hook (#53)',
       '',
       '## Current state',
       '- CRITICAL_STATE_ALIVE (#50)',
@@ -421,9 +428,11 @@ describe('strataCompact', () => {
     })
     await strataCompact(engine, { trigger: 'manual', messages: MESSAGES }, builtIn, SESSION)
     expect(models).toHaveLength(2)
-    // Chunk 2's prompt must still contain Current state and Open items (not chopped off by raw slice!).
     expect(models[1]?.prompt).toContain('CRITICAL_STATE_ALIVE')
     expect(models[1]?.prompt).toContain('CRITICAL_TODO_ALIVE')
+    expect(models[1]?.prompt).toContain('[USER] Do not deploy (#52)')
+    expect(models[1]?.prompt).toContain('blocked by the deploy hook (#53)')
+    expect(models[1]?.prompt).not.toContain('Earlier decision')
     expect(models[1]?.prompt).not.toContain('Old dead end 0 ')
   })
 
@@ -505,7 +514,7 @@ describe('strataCompact', () => {
     expect(logs.some(l => l.includes('HTTP 400'))).toBe(true)
   })
 
-  test('trimIntermediateLedger drops empty low-priority sections before trimming Current state and avoids splitting surrogate pairs', async () => {
+  test('intermediate ledger trim drops empty low-priority sections before trimming Current state and avoids splitting surrogate pairs', async () => {
     const models: ModelCompleteRequest[] = []
     const stdout = JSON.stringify({ entries: [{ keep: 2 }], stats: { rawChars: 7000, outputChars: 3500, matched: 0, previousOutput: 0, cut: 2, ledgerThrough: 2 } })
     const chunk1WithEmptyDeadEnds = [
